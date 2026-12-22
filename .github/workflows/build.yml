@@ -1,7 +1,7 @@
 name: build
 on:
   push:
-    branches: [main]
+    branches: [main, "claude/**"]
     paths: ["robot/**", "tools/**", ".github/workflows/build.yml"]
   workflow_dispatch:
 permissions:
@@ -13,17 +13,36 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: arduino/setup-arduino-cli@v2
+      - name: Check that wireless update stays in robot.ino
+        run: |
+          for call in begin poll; do
+            sed 's://.*::' robot/robot.ino | grep -q "PhoneOTA\.$call()" || {
+              echo "::error file=robot/robot.ino,line=1::PhoneOTA.$call() がありません。消すと無線で書き込めなくなります"
+              exit 1
+            }
+          done
       - name: Install board and library
         run: |
           arduino-cli core update-index
           arduino-cli core install arduino:renesas_uno
           arduino-cli lib install ArduinoGraphics
       - name: Compile
+        shell: bash
         run: |
           printf '#pragma once\n#define FW_BUILD %s\n#define OTA_REPO "%s"\n' "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY" > robot/build_info.h
-          arduino-cli compile -b arduino:renesas_uno:unor4wifi --output-dir out robot
+          arduino-cli compile --no-color -b arduino:renesas_uno:unor4wifi --output-dir out robot 2>&1 | tee build.log || {
+            # エディターが行番号つきで表示できる形にする
+            sed -nE 's#^.*/robot/([^:/]+):([0-9]+):[0-9]+: (fatal )?error: (.*)$#::error file=robot/\1,line=\2::\4#p' build.log
+            exit 1
+          }
           mkdir pub && python3 tools/bin2ota.py out/robot.ino.bin pub/firmware.ota
+      # スマホのClaudeは claude/ で始まるブランチにしか送れないので、ビルドが通ったら main に取り込む
+      - name: Merge Claude's branch into main
+        if: startsWith(github.ref, 'refs/heads/claude/')
+        run: git push origin HEAD:main
       - name: Publish to firmware branch
         env:
           TOKEN: ${{ github.token }}

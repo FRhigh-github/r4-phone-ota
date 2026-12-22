@@ -16,7 +16,7 @@ static const char AP_PASS[] = "phoneota";
 static const char OTA_PATH[] = "/update.bin";
 static const uint32_t CONFIG_MAGIC = 0x52344F55;
 static const uint32_t OLD_MAGIC = 0x52344F54;
-static const int SETUP_PIN = A5;   // Wi-Fiにつながらず、かつA5とGNDをつないで起動した時だけ再設定
+static const int BUTTON_PIN = A5;  // GNDとの間にスイッチ。長押しで書き込み、押したまま起動してWi-Fiにつながらなければ再設定
 
 struct Net { char ssid[33]; char pass[64]; };
 struct Config { uint32_t magic; Net net[2]; char pin[17]; };          // Wi-Fiは2つまで
@@ -44,10 +44,14 @@ static WiFiServer server(80);
 
 static ArduinoLEDMatrix matrix;
 
-static void showText(const char *s) {
+static void startDraw() {
   static bool ready = false;
   if (!ready) ready = matrix.begin();
   matrix.beginDraw();
+}
+
+static void showText(const char *s) {
+  startDraw();
   matrix.stroke(0xFFFFFFFF);
   matrix.textScrollSpeed(130);
   matrix.textFont(Font_5x7);
@@ -61,7 +65,7 @@ static void showText(const char *s) {
 
 // 3桁までの数字を流さずに表示したままにする
 static void showStill(const char *s) {
-  matrix.beginDraw();
+  startDraw();
   matrix.clear();
   matrix.stroke(0xFFFFFFFF);
   matrix.textFont(Font_4x6);
@@ -132,6 +136,16 @@ static bool readLine(WiFiClient &c, String &line, unsigned long deadline) {
 }
 
 // ---- 更新 ----
+// OTAUpdate::startDownload() は命令が127文字までで、長いURLだと途中で切れて返事が来ない。分けて送る
+static int startDownload(const char *url) {
+  std::string res;
+  modem.timeout(60000);
+  modem.write_nowait(std::string(PROMPT(_OTA_DOWNLOAD_START)), res, "%s", CMD_WRITE(_OTA_DOWNLOAD_START));
+  modem.write_nowait(std::string(PROMPT(_OTA_DOWNLOAD_START)), res, "%s", url);
+  bool ok = modem.write(std::string(PROMPT(_OTA_DOWNLOAD_START)), res, ",%s\r\n", OTA_PATH);
+  modem.timeout(MODEM_TIMEOUT);
+  return ok ? atoi(res.c_str()) : (int)OTAUpdate::Error::Modem;
+}
 static void rebootAfterFailure(OTAUpdate &ota, const char *step, int code) {
   Serial.print("OTA failed: "); Serial.print(step); Serial.print(" "); Serial.println(code);
   showText((String("ERR ") + step + " " + code).c_str());
@@ -144,12 +158,15 @@ static void runUpdate(const char *sha) {
   OTAUpdate ota;
   String url = String("https://raw.githubusercontent.com/") + OTA_REPO + "/" + sha + "/firmware.ota";
   Serial.println(url);
+  // 書き込み中にモーターなどが動き続けないよう、全部のピンをリセット直後と同じ状態にする
+  for (int p = 0; p <= A5; p++) pinMode(p, INPUT);
+  showStill("UP");
 
   int r = ota.begin(OTA_PATH);
   if (r != OTAUpdate::OTA_ERROR_NONE) rebootAfterFailure(ota, "begin", r);
   r = ota.setCACert(root_ca);
   if (r != OTAUpdate::OTA_ERROR_NONE) rebootAfterFailure(ota, "cert", r);
-  int size = ota.startDownload(url.c_str(), OTA_PATH);
+  int size = startDownload(url.c_str());
   if (size <= 0) rebootAfterFailure(ota, "get", size);
 
   int got = 0, prev = -1;
@@ -174,6 +191,36 @@ static bool validSha(const char *s) {
   return true;
 }
 
+// GitHub の firmware ブランチにある最新ビルドの番号(sha)を聞く
+static bool latestBuild(char sha[41]) {
+  WiFiSSLClient gh;
+  sha[0] = 0;
+  if (!gh.connect("github.com", 443)) return false;
+  gh.print("GET /" OTA_REPO "/info/refs?service=git-upload-pack HTTP/1.1\r\n"
+           "Host: github.com\r\nUser-Agent: r4-phone-ota\r\nConnection: close\r\n\r\n");
+  String line;
+  unsigned long deadline = millis() + 10000;
+  while (!sha[0] && readLine(gh, line, deadline)) {
+    int i = line.indexOf(" refs/heads/firmware");
+    if (i >= 40) line.substring(i - 40, i).toCharArray(sha, 41);
+  }
+  gh.stop();
+  return validSha(sha);
+}
+
+// スイッチを2秒押し続けたら、最新のビルドを書き込む
+static void checkButton() {
+  static unsigned long since = 0;
+  if (digitalRead(BUTTON_PIN) == HIGH) { since = 0; return; }
+  if (!since) since = millis() | 1;
+  if (millis() - since < 2000) return;
+  since = 0;
+  if (!PhoneOTA.online()) { showText("NO WIFI"); return; }
+  showStill("GET");
+  char sha[41];
+  if (latestBuild(sha)) runUpdate(sha);
+  showText("ERR github");
+}
 // ---- 本体 ----
 void PhoneOTAClass::serve(bool portal) {
   WiFiClient c = server.available();
@@ -302,18 +349,16 @@ void PhoneOTAClass::setupPortal() {
 
 void PhoneOTAClass::begin() {
   Serial.begin(115200);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
   if (WiFi.status() == WL_NO_MODULE) { showText("NO WIFI MODULE"); return; }
   Serial.print("Wi-Fi firmware: "); Serial.println(WiFi.firmwareVersion());
+  Serial.print("Build: "); Serial.println(FW_BUILD);
 
   loadConfig();
   if (!cfg.net[0].ssid[0] || strlen(cfg.pin) < 4) setupPortal();
 
   if (!connect()) {
-    pinMode(SETUP_PIN, INPUT_PULLUP);
-    delay(5);
-    bool wantSetup = digitalRead(SETUP_PIN) == LOW;
-    pinMode(SETUP_PIN, INPUT);
-    if (wantSetup) setupPortal();
+    if (digitalRead(BUTTON_PIN) == LOW) setupPortal();
     return;             // 自分のプログラムを動かしながら、poll() が裏で接続を試し続ける
   }
   IPAddress addr = WiFi.localIP();
@@ -324,12 +369,13 @@ void PhoneOTAClass::begin() {
   showStill(ip.substring(ip.lastIndexOf('.') + 1).c_str());
   // 自分のプログラムが固まっていても、リセット直後のこの8秒なら更新できる
   unsigned long t = millis();
-  while (millis() - t < 8000) { serve(false); delay(5); }
+  while (millis() - t < 8000) { serve(false); checkButton(); delay(5); }
 }
 
 void PhoneOTAClass::poll() {
   static unsigned long last = 0, checked = 0, tried = 0;
   if (!cfg.net[0].ssid[0] || millis() - last < 200) return;   // 確認は0.2秒おき
+  checkButton();
   if (_online) {
     if (millis() - checked > 5000) {
       checked = millis();

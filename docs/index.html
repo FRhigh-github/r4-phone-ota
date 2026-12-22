@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#15357a">
+<title>R4 エディター</title>
+<style>
+/* 色は基板から: 青いレジスト、白いシルク、赤いLED、黒いピンヘッダ */
+:root{--pcb:#15357a;--pcb-deep:#0f2759;--silk:#f3f6fb;--led:#ff3b30;--paper:#f3f6fb;--ink:#14213d;--faint:#5b6b8c;--rule:#cfd8ea;
+--kw:#0b57c2;--fn:#7a2e9e;--str:#9a3412;--num:#a3154f;--com:#47705a;--pin:#1b1d22;--bad:#ffd9d6}
+@media (prefers-color-scheme:dark){:root{--paper:#0b1733;--ink:#e6ecf8;--faint:#93a4c7;--rule:#24386b;
+--kw:#8ab8ff;--fn:#d9a8f5;--str:#ffb68a;--num:#ff9dbd;--com:#8fc4a5;--bad:#5c1f2a}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--pcb);color:var(--ink);font:16px/1.5 system-ui,sans-serif;-webkit-text-size-adjust:100%}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;border:0;touch-action:manipulation}
+:focus-visible{outline:3px solid #ffb020;outline-offset:2px}
+#app{position:fixed;inset:0 0 auto 0;height:100dvh;display:flex;flex-direction:column}
+header{background:var(--pcb);color:var(--silk);padding:max(10px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) 10px max(14px,env(safe-area-inset-left));display:grid;grid-template-columns:auto 1fr auto;gap:12px;align-items:center}
+#led{display:grid;grid-template-columns:repeat(12,5px);gap:2px;padding:5px;background:var(--pcb-deep);border:1px solid #5673b3}
+#led i{width:5px;height:5px;background:#3b5590}
+#led i.on{background:var(--led)}
+#msg{font-size:14px;line-height:1.4;min-height:2.8em;display:flex;align-items:center;overflow-wrap:anywhere}
+#save{background:var(--silk);color:var(--pcb);font-weight:700;min-height:44px;padding:0 18px;border-radius:4px}
+#save:disabled{background:transparent;color:#b9c7e6;box-shadow:inset 0 0 0 1px #5673b3;cursor:default}
+#act{display:flex;gap:8px;padding:0 14px 10px;background:var(--pcb);flex-wrap:wrap}
+#act:empty{display:none}
+#act>*{min-height:44px;padding:0 14px;display:inline-flex;align-items:center;border-radius:4px;background:var(--pcb-deep);color:var(--silk);box-shadow:inset 0 0 0 1px #5673b3;text-decoration:none;font-size:15px}
+#scroll{flex:1;min-height:0;overflow:auto;background:var(--paper);-webkit-overflow-scrolling:touch}
+#code{display:grid;grid-template-columns:auto 1fr;min-width:max-content;min-height:100%;font:16px/1.6 ui-monospace,Menlo,Consolas,monospace;tab-size:2}
+#nums,#hl,#ta{margin:0;padding:12px 0 40vh;white-space:pre;font:inherit;letter-spacing:0}
+#nums{position:sticky;left:0;z-index:2;background:var(--paper);color:var(--faint);text-align:right;padding-left:10px;padding-right:10px;border-right:1px solid var(--rule);user-select:none;-webkit-user-select:none;font-size:13px;line-height:25.6px}
+#nums b{display:block;font-weight:400}
+#nums b.bad{background:var(--led);color:#fff;margin:0 -10px;padding:0 10px}
+#pane{position:relative}
+#hl{padding-left:10px;padding-right:32px;min-height:100%;pointer-events:none}
+#ta{position:absolute;inset:0;width:100%;height:100%;padding-left:10px;border:0;border-radius:0;background:none;color:transparent;caret-color:var(--led);resize:none;overflow:hidden;outline:0;-webkit-appearance:none;appearance:none}
+#ta::selection{background:#6d9bf055}
+/* iOSのtextareaは内側に3pxの余白を足すので、色付けの文字とそろえる */
+@supports (-webkit-touch-callout:none){#ta{left:-3px;width:calc(100% + 6px)}}
+.k{color:var(--kw)}.f{color:var(--fn)}.s{color:var(--str)}.n{color:var(--num)}.c{color:var(--com)}.x{background:var(--bad)}
+#keys{background:var(--pin);display:flex;gap:4px;overflow-x:auto;padding:6px max(8px,env(safe-area-inset-right)) max(6px,env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left));scrollbar-width:none}
+#keys::-webkit-scrollbar{display:none}
+#keys button{flex:0 0 auto;min-width:44px;height:44px;padding:0 10px;background:#33363e;color:#fff;border-radius:2px;font:18px ui-monospace,Menlo,Consolas,monospace}
+#keys .w{font:15px system-ui,sans-serif}
+#keys button:active{background:#565b67}
+#keys button:disabled{color:#8b8f99}
+dialog{border:1px solid #5673b3;border-radius:6px;padding:22px;width:min(30rem,calc(100vw - 28px));max-height:calc(100dvh - 28px);overflow:auto;background:var(--paper);color:var(--ink)}
+dialog::backdrop{background:#081430cc}
+dialog h1{font-size:20px;line-height:1.35;margin:0 0 8px}
+dialog ol{padding-left:1.4em;margin:12px 0}
+dialog li{margin:8px 0}
+dialog a{color:var(--kw)}
+dialog p{margin:0 0 10px}
+dialog b{white-space:nowrap}
+dialog label{display:block;font-weight:600;margin-top:14px}
+dialog input{width:100%;min-height:46px;padding:0 12px;margin-top:4px;border:1px solid var(--faint);border-radius:4px;background:transparent;font-size:16px}
+.row{display:flex;gap:10px;margin-top:16px}
+.row button{flex:1;min-height:46px;border-radius:4px;background:var(--pcb);color:#fff;font-weight:700}
+.row .sub{background:transparent;color:var(--ink);box-shadow:inset 0 0 0 1px var(--faint);font-weight:400}
+#terr{color:#c21f16;min-height:1.5em;margin:8px 0 0}
+@media (prefers-color-scheme:dark){#terr{color:#ff9a92}.row button:not(.sub){background:#3565c9}}
+.small{font-size:14px;color:var(--faint)}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div id="led" aria-hidden="true"></div>
+    <div id="msg" role="status" aria-live="polite">読み込み中</div>
+    <button id="save" disabled>保存</button>
+  </header>
+  <div id="act"></div>
+  <div id="scroll"><div id="code"><div id="nums" aria-hidden="true"></div><div id="pane"><pre id="hl" aria-hidden="true"></pre><textarea id="ta" aria-label="robot.ino のコード" wrap="off" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" disabled></textarea></div></div></div>
+  <div id="keys" role="toolbar" aria-label="記号の入力"></div>
+</div>
+
+<dialog id="dlg" aria-labelledby="dt">
+  <h1 id="dt">保存するための鍵を登録</h1>
+  <p>GitHubで鍵（トークン）を1つ作って貼ります。最初の1回だけです。</p>
+  <ol>
+    <li><a id="mk" target="_blank" rel="noopener">GitHubの鍵を作るページを開く</a></li>
+    <li>Repository access で「Only select repositories」を選び、<b>r4-phone-ota だけ</b>を選ぶ</li>
+    <li>Permissions の Contents が「Read and write」なのを確かめ、いちばん下の Generate token を押す</li>
+    <li>出てきた <b>github_pat_</b> で始まる文字を下に貼る</li>
+  </ol>
+  <label for="tok">鍵</label>
+  <input id="tok" type="password" autocomplete="off" autocapitalize="none" spellcheck="false">
+  <p id="terr" role="alert"></p>
+  <p class="small">鍵はこのブラウザの中にだけ保存し、GitHub以外には送りません。</p>
+  <div class="row"><button class="sub" id="tcancel">あとで</button><button id="tok-ok">登録</button></div>
+</dialog>
+
+<script>
+'use strict';
+const REPO='FRhigh-github/r4-phone-ota',FILE='robot/robot.ino',BOARD='http://172.20.10.10';
+const $=i=>document.getElementById(i),ta=$('ta'),store=localStorage;
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+let base='',sha='',busy=false,ready=false,bad=new Map;
+
+// ---- LEDマトリクス (12x8) ----
+const ART={
+ idle:['............','............','............','............','............','............','............','............'],
+ edit:['.........##.','........#..#','.......#..#.','......#..#..','.....#..#...','....#..#....','....###.....','............'],
+ ok:['............','..........#.','.........##.','........##..','.#.....##...','.##...##....','..##.##.....','...###......'],
+ bad:['..##....##..','...##..##...','....####....','.....##.....','.....##.....','....####....','...##..##...','..##....##..']};
+const dots=[...Array(96)].map(()=>$('led').appendChild(document.createElement('i')));
+let sweep=0;
+function led(name){clearInterval(sweep);
+ if(name!='busy'){[...ART[name].join('')].forEach((c,i)=>dots[i].classList.toggle('on',c=='#'));return}
+ let x=0;const still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+ const draw=()=>{dots.forEach((d,i)=>d.classList.toggle('on',still?(i>>0)/12>>0==4:(i%12+12-x)%12<3));x=(x+1)%12};
+ draw();if(!still)sweep=setInterval(draw,110)}
+function say(text,art,acts=[]){$('msg').textContent=text;led(art);
+ $('act').replaceChildren(...acts.map(([t,f])=>{const e=document.createElement(typeof f=='string'?'a':'button');e.textContent=t;
+  if(typeof f=='string'){e.href=f;e.target='_blank';e.rel='noopener'}else e.onclick=f;return e}))}
+
+// ---- 表示 ----
+const RE=/(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|("(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?)|(^[ \t]*#\w+)|\b(0x[\da-fA-F]+|\d+\.?\d*[fFuUlL]*)\b|\b(void|int|long|short|char|float|double|bool|byte|word|unsigned|signed|const|static|struct|class|enum|if|else|for|while|do|switch|case|default|break|continue|return|true|false|uint8_t|uint16_t|uint32_t|int8_t|int16_t|int32_t|String|HIGH|LOW|INPUT|OUTPUT|INPUT_PULLUP|LED_BUILTIN)\b|\b([A-Za-z_]\w*)(?=\s*\()/gm;
+const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+function paint(){const v=ta.value;let out='',p=0;
+ for(const m of v.matchAll(RE)){const cls=['c','s','k','n','k','f'][m.slice(1).findIndex(x=>x!==undefined)];
+  out+=esc(v.slice(p,m.index))+`<span class="${cls}">${esc(m[0])}</span>`;p=m.index+m[0].length}
+ $('hl').innerHTML=out+esc(v.slice(p))+'\n';
+ $('nums').innerHTML=v.split('\n').map((_,i)=>`<b${bad.has(i+1)?' class="bad"':''}>${i+1}</b>`).join('');
+ $('save').disabled=!ready||busy||v==base}
+
+// ---- 編集と「戻す」 ----
+let hist=[],lastPush=0;
+function snap(force){const now=Date.now();if(force||now-lastPush>600){hist.push([ta.value,ta.selectionStart]);if(hist.length>200)hist.shift()}lastPush=now;$('undo').disabled=!hist.length}
+function changed(){bad.clear();
+ if(ta.value!=base)store.draft=JSON.stringify({sha,base,text:ta.value});else store.removeItem('draft');
+ paint();if(!busy)ta.value==base?say('保存済み','idle'):say('保存していない変更があります','edit')}
+function put(t,back=0){snap(true);ta.setRangeText(t,ta.selectionStart,ta.selectionEnd,'end');
+ if(back)ta.selectionStart=ta.selectionEnd=ta.selectionEnd-back;changed()}
+ta.addEventListener('beforeinput',e=>{
+ if((e.inputType=='insertLineBreak'||e.inputType=='insertParagraph')&&!e.isComposing){ // 改行したら字下げをそろえる
+  e.preventDefault();const line=ta.value.slice(0,ta.selectionStart).split('\n').pop();
+  put('\n'+line.match(/^\s*/)[0]+(/\{\s*$/.test(line)?'  ':''));return}
+ snap(false)});
+ta.addEventListener('input',e=>{
+ if(!e.isComposing&&/[“”‘’]/.test(ta.value)){ // スマホが勝手に変える引用符を戻す
+  const s=ta.selectionStart;ta.value=ta.value.replace(/[“”]/g,'"').replace(/[‘’]/g,"'");ta.selectionStart=ta.selectionEnd=s}
+ changed()});
+const key=(label,name,fn,wide)=>{const b=document.createElement('button');b.textContent=label;b.setAttribute('aria-label',name);if(wide)b.className='w';
+ b.onpointerdown=e=>e.preventDefault();b.onclick=()=>{if(ready)fn()};$('keys').append(b);return b};
+key('戻す','元に戻す',()=>{const h=hist.pop();if(!h)return;ta.value=h[0];ta.selectionStart=ta.selectionEnd=h[1];$('undo').disabled=!hist.length;lastPush=0;changed()},1).id='undo';
+$('undo').disabled=true;
+key('字下げ','字下げ',()=>put('  '),1);
+key('←','カーソルを左へ',()=>{ta.focus();const s=Math.max(0,ta.selectionStart-1);ta.setSelectionRange(s,s)});
+key('→','カーソルを右へ',()=>{ta.focus();const s=ta.selectionEnd+1;ta.setSelectionRange(s,s)});
+for(const p of['()','{}','""','[]'])key(p,p,()=>put(p,1));
+for(const c of[';','=','<','>','+','-','*','/','&','|','!',',','.','_','//'])key(c,c,()=>put(c));
+function go(n){const L=ta.value.split('\n'),s=L.slice(0,n-1).join('\n').length+(n>1?1:0);
+ $('scroll').scrollTop=(n-4)*25.6;ta.focus({preventScroll:true});ta.setSelectionRange(s,s+(L[n-1]||'').length)}
+
+// ---- GitHub ----
+async function api(path,opt={}){
+ const send=auth=>fetch('https://api.github.com/repos/'+REPO+path,{cache:'no-store',...opt,
+  headers:{Accept:'application/vnd.github+json',...(auth&&store.token?{Authorization:'Bearer '+store.token}:{})}});
+ let r=await send(true);
+ if(!opt.method&&store.token&&(r.status==401||r.status==403))r=await send(false); // 公開情報は鍵なしでも読める
+ if(!r.ok)throw Object.assign(Error('HTTP '+r.status),{status:r.status});
+ return r.json()}
+const why=e=>e.status==401?'鍵が無効か、期限切れです':e.status==403||e.status==429?'鍵に書き込みの権限がないか、GitHubの回数の上限です':
+ e.status==404?'鍵で選んだリポジトリに r4-phone-ota が入っていません':e.status?'GitHubのエラー（'+e.message+'）':'通信できません。電波を確かめてください';
+const dec=b=>new TextDecoder().decode(Uint8Array.from(atob(b.replace(/\s/g,'')),c=>c.charCodeAt(0)));
+const enc=s=>{let o='';for(const b of new TextEncoder().encode(s))o+=String.fromCharCode(b);return btoa(o)};
+const fetchFile=()=>api('/contents/'+FILE+'?ref=main');
+
+async function load(){
+ let draft=null;try{draft=JSON.parse(store.draft)}catch{}
+ try{const f=await fetchFile();sha=f.sha;base=dec(f.content).replace(/\r\n/g,'\n')}
+ catch(e){if(!draft){say('読み込めません。'+why(e),'bad',[['もう一度読み込む',load]]);return}sha=draft.sha;base=draft.base}
+ ready=true;ta.disabled=false;ta.value=base;hist=[];
+ if(draft&&draft.text!=base){sha=draft.sha;base=draft.base;ta.value=draft.text;paint();
+  say('前回の、保存していない変更を開きました','edit',[['変更を捨てる',discard]])}
+ else{store.removeItem('draft');paint();say('保存済み','idle')}}
+function discard(){if(!confirm('保存していない変更を捨てて、GitHubの最新を開きますか？'))return;store.removeItem('draft');ready=false;load()}
+
+async function save(force){
+ if(!store.token){$('dlg').showModal();return}
+ if(busy)return;busy=true;bad.clear();const text=ta.value;paint();say('保存しています','busy');
+ try{
+  if(force)sha=(await fetchFile()).sha;
+  const r=await api('/contents/'+FILE,{method:'PUT',body:JSON.stringify({message:'スマホから robot.ino を編集',branch:'main',sha,content:enc(text)})});
+  sha=r.content.sha;base=text;
+  if(ta.value==base)store.removeItem('draft');else store.draft=JSON.stringify({sha,base,text:ta.value});
+  paint();await build(r.commit.sha)
+ }catch(e){
+  if(e.status==409||e.status==422)say('ほかの場所でもコードが変更されています','bad',[['この内容で上書き',()=>save(true)],['変更を捨てて最新を開く',discard]]);
+  else say('保存できません。'+why(e),'bad',e.status==401||e.status==403||e.status==404?[['鍵を登録し直す',()=>$('dlg').showModal()]]:[])}
+ busy=false;paint()}
+
+async function build(commit){
+ say('保存しました。ビルドしています（1〜2分）','busy');
+ for(let i=0,miss=0;i<90;i++){await wait(5000);let w;
+  try{w=(await api('/actions/runs?per_page=1&head_sha='+commit)).workflow_runs[0];miss=0}catch(e){if(++miss>5){say('保存しました。ビルドの結果は確認できません。'+why(e),'bad');return}continue}
+  if(!w||w.status!='completed')continue;
+  if(w.conclusion=='success'){say('ビルド'+w.run_number+'ができました。ボードのスイッチを2秒長押しすると書き込みます','ok',[['ボードのページを開く',BOARD]]);return}
+  await errors(commit,w.html_url);return}
+ say('ビルドが終わりません','bad',[['GitHubで見る','https://github.com/'+REPO+'/actions']])}
+async function errors(commit,url){let list=[];
+ try{for(const c of(await api('/commits/'+commit+'/check-runs')).check_runs)
+  list.push(...(await api('/check-runs/'+c.id+'/annotations')).filter(a=>a.annotation_level=='failure'&&a.path.startsWith('robot/')))}catch{}
+ const mine=list.filter(a=>a.path==FILE);bad=new Map(mine.map(a=>[a.start_line,a.message]));paint();
+ const a=mine[0]||list[0];
+ if(!a)say('ビルドに失敗しました。ボードは前のままです','bad',[['GitHubで原因を見る',url]]);
+ else if(a.path!=FILE)say(a.path+' '+a.start_line+'行目: '+a.message,'bad',[['GitHubで見る',url]]);
+ else say(a.start_line+'行目: '+a.message,'bad',[[a.start_line+'行目へ移動',()=>go(a.start_line)]])}
+
+// ---- 鍵 ----
+$('mk').href='https://github.com/settings/personal-access-tokens/new?'+new URLSearchParams({name:'R4 editor',description:'r4-phone-ota',target_name:REPO.split('/')[0],expires_in:'365',contents:'write',actions:'read'});
+$('tcancel').onclick=()=>$('dlg').close();
+$('tok-ok').onclick=()=>{const t=$('tok').value.trim();
+ if(!/^(github_pat_|ghp_)\w+$/.test(t)){$('terr').textContent='github_pat_ で始まる文字を、全部貼ってください';return}
+ store.token=t;$('tok').value='';$('terr').textContent='';$('dlg').close();save()};
+$('save').onclick=()=>save();
+addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key=='s'){e.preventDefault();if(!$('save').disabled)save()}});
+
+// キーボードが出ても記号キーが隠れないようにする
+if(window.visualViewport){const fit=()=>{$('app').style.height=visualViewport.height+'px';$('app').style.transform='translateY('+visualViewport.offsetTop+'px)'};
+ visualViewport.addEventListener('resize',fit);visualViewport.addEventListener('scroll',fit);fit()}
+led('busy');load();
+</script>
+</body>
+</html>
