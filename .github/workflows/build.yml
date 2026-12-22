@@ -1,0 +1,35 @@
+name: build
+on:
+  push:
+    branches: [main]
+    paths: ["robot/**", "tools/**", ".github/workflows/build.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: firmware
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install board and library
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install arduino:renesas_uno
+          arduino-cli lib install ArduinoGraphics
+      - name: Compile
+        run: |
+          printf '#pragma once\n#define FW_BUILD %s\n#define OTA_REPO "%s"\n' "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY" > robot/build_info.h
+          arduino-cli compile -b arduino:renesas_uno:unor4wifi --output-dir out robot
+          mkdir pub && python3 tools/bin2ota.py out/robot.ino.bin pub/firmware.ota
+      - name: Publish to firmware branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          cd pub
+          git init -q -b firmware
+          git add firmware.ota
+          git -c user.name=build-bot -c user.email=build-bot@users.noreply.github.com commit -qm "build $GITHUB_RUN_NUMBER"
+          git push -qf "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git" firmware
