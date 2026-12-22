@@ -242,12 +242,18 @@ void PhoneOTAClass::serve(bool portal) {
   c.stop();
 }
 
+// WiFi.config() は親機モードまで有効にし、localIP() が 0.0.0.0 になるので、子機のアドレスだけを設定する
+static void setStationIP(const char *ip, const char *gw, const char *mask) {
+  std::string res;
+  modem.begin();
+  modem.write(std::string(PROMPT(_SETIP)), res, "%s%s,%s,%s,%s\r\n", CMD_WRITE(_SETIP), ip, gw, mask, gw);
+}
+
 // iPhoneのテザリングなら、アドレスをいつも 172.20.10.10 にする
 static void fixTetherAddress() {
   IPAddress ip = WiFi.localIP();
   if (ip[0] != 172 || ip[1] != 20 || ip[2] != 10 || ip[3] == 10) return;
-  IPAddress gw(172, 20, 10, 1);
-  WiFi.config(IPAddress(172, 20, 10, 10), gw, gw, IPAddress(255, 255, 255, 240));
+  setStationIP("172.20.10.10", "172.20.10.1", "255.255.255.240");
   delay(500);
 }
 
@@ -255,9 +261,8 @@ static void fixTetherAddress() {
 static void startJoin(int i) {
   cur = i;
   // 前の固定アドレスが残っていると他のWi-Fiで使えないので、自動取得に戻す
-  IPAddress none(0, 0, 0, 0);
   WiFi.disconnect();
-  WiFi.config(none, none, none, none);
+  setStationIP("0.0.0.0", "0.0.0.0", "0.0.0.0");
   WiFi.setTimeout(0);
   WiFi.begin(cfg.net[i].ssid, cfg.net[i].pass[0] ? cfg.net[i].pass : nullptr);
 }
