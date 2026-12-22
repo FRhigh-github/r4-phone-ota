@@ -14,10 +14,32 @@ PhoneOTAClass PhoneOTA;
 static const char AP_NAME[] = "R4-Setup";
 static const char AP_PASS[] = "phoneota";
 static const char OTA_PATH[] = "/update.bin";
-static const uint32_t CONFIG_MAGIC = 0x52344F54;
+static const uint32_t CONFIG_MAGIC = 0x52344F55;
+static const uint32_t OLD_MAGIC = 0x52344F54;
+static const int SETUP_PIN = A5;   // Wi-Fiにつながらず、かつA5とGNDをつないで起動した時だけ再設定
 
-struct Config { uint32_t magic; char ssid[33]; char pass[64]; char pin[17]; };
+struct Net { char ssid[33]; char pass[64]; };
+struct Config { uint32_t magic; Net net[2]; char pin[17]; };          // Wi-Fiは2つまで
+struct OldConfig { uint32_t magic; char ssid[33]; char pass[64]; char pin[17]; };
 static Config cfg;
+static int cur = 0;                // 今使っている(試している) Wi-Fi
+
+static void loadConfig() {
+  EEPROM.get(0, cfg);
+  if (cfg.magic == OLD_MAGIC) {     // 前の版の設定を引き継ぐ
+    OldConfig o;
+    EEPROM.get(0, o);
+    memset(&cfg, 0, sizeof cfg);
+    cfg.magic = CONFIG_MAGIC;
+    memcpy(cfg.net[0].ssid, o.ssid, sizeof o.ssid);
+    memcpy(cfg.net[0].pass, o.pass, sizeof o.pass);
+    memcpy(cfg.pin, o.pin, sizeof o.pin);
+  } else if (cfg.magic != CONFIG_MAGIC) {
+    memset(&cfg, 0, sizeof cfg);
+  }
+  for (Net &n : cfg.net) n.ssid[32] = n.pass[63] = 0;
+  cfg.pin[16] = 0;
+}
 static WiFiServer server(80);
 
 static ArduinoLEDMatrix matrix;
@@ -27,13 +49,25 @@ static void showText(const char *s) {
   if (!ready) ready = matrix.begin();
   matrix.beginDraw();
   matrix.stroke(0xFFFFFFFF);
-  matrix.textScrollSpeed(60);
+  matrix.textScrollSpeed(130);
   matrix.textFont(Font_5x7);
   matrix.beginText(0, 1, 0xFFFFFF);
   matrix.print("  ");
   matrix.print(s);
   matrix.print("  ");
   matrix.endText(SCROLL_LEFT);
+  matrix.endDraw();
+}
+
+// 3桁までの数字を流さずに表示したままにする
+static void showStill(const char *s) {
+  matrix.beginDraw();
+  matrix.clear();
+  matrix.stroke(0xFFFFFFFF);
+  matrix.textFont(Font_4x6);
+  matrix.beginText(0, 1, 0xFFFFFF);
+  matrix.print(s);
+  matrix.endText();
   matrix.endDraw();
 }
 
@@ -159,17 +193,24 @@ void PhoneOTAClass::serve(bool portal) {
     if (c.available()) body += (char)c.read(); else delay(1);
   }
 
-  if (portal && req.startsWith("POST /wifi ")) {
-    Config n;
+  if (req.startsWith("POST /wifi ")) {
+    Net n;
+    char pin[17];
     memset(&n, 0, sizeof n);
-    n.magic = CONFIG_MAGIC;
-    bool ok = formValue(body, "ssid", n.ssid, sizeof n.ssid) &&
+    bool ok = formValue(body, "ssid", n.ssid, sizeof n.ssid) && n.ssid[0] &&
               formValue(body, "pass", n.pass, sizeof n.pass) &&
-              formValue(body, "pin", n.pin, sizeof n.pin) && n.ssid[0] && strlen(n.pin) >= 4;
+              formValue(body, "pin", pin, sizeof pin) && strlen(pin) >= 4;
     if (!ok) reply(c, "400 Bad Request", "text/plain", "入力を確認してください (PINは4〜16文字)");
+    else if (!portal && strcmp(pin, cfg.pin)) { delay(1000); reply(c, "403 Forbidden", "text/plain", "PINが違います"); }
     else {
-      EEPROM.put(0, n);
-      reply(c, "200 OK", "text/plain", "保存しました。再起動します。スマホをいつものWi-Fiに戻し、LEDに流れるIPアドレスを開いてください。");
+      // 同じ名前なら上書き、空きがあれば追加、なければ今使っていない方を入れ替える
+      int slot = !cfg.net[0].ssid[0] || !strcmp(cfg.net[0].ssid, n.ssid) ? 0
+               : !cfg.net[1].ssid[0] || !strcmp(cfg.net[1].ssid, n.ssid) ? 1 : (portal ? 1 : 1 - cur);
+      cfg.magic = CONFIG_MAGIC;
+      cfg.net[slot] = n;
+      strcpy(cfg.pin, pin);
+      EEPROM.put(0, cfg);
+      reply(c, "200 OK", "text/plain", "保存しました。再起動します。");
       delay(500); c.stop(); delay(500);
       NVIC_SystemReset();
     }
@@ -187,6 +228,8 @@ void PhoneOTAClass::serve(bool portal) {
       delay(300); c.stop();
       runUpdate(sha);
     }
+  } else if (req.startsWith("GET /setup ")) {
+    reply(c, "200 OK", "text/html", SETUP_PAGE);
   } else if (req.startsWith("GET /info ")) {
     reply(c, "200 OK", "application/json",
           (String("{\"build\":") + FW_BUILD + ",\"repo\":\"" OTA_REPO "\"}").c_str());
@@ -199,32 +242,57 @@ void PhoneOTAClass::serve(bool portal) {
   c.stop();
 }
 
+// iPhoneのテザリングなら、アドレスをいつも 172.20.10.10 にする
+static void fixTetherAddress() {
+  IPAddress ip = WiFi.localIP();
+  if (ip[0] != 172 || ip[1] != 20 || ip[2] != 10 || ip[3] == 10) return;
+  IPAddress gw(172, 20, 10, 1);
+  WiFi.config(IPAddress(172, 20, 10, 10), gw, gw, IPAddress(255, 255, 255, 240));
+  delay(500);
+}
+
+// 接続を始めるだけで、つながるのは待たない
+static void startJoin(int i) {
+  cur = i;
+  // 前の固定アドレスが残っていると他のWi-Fiで使えないので、自動取得に戻す
+  IPAddress none(0, 0, 0, 0);
+  WiFi.disconnect();
+  WiFi.config(none, none, none, none);
+  WiFi.setTimeout(0);
+  WiFi.begin(cfg.net[i].ssid, cfg.net[i].pass[0] ? cfg.net[i].pass : nullptr);
+}
+
+static int nextNet() { return cfg.net[1 - cur].ssid[0] ? 1 - cur : cur; }
+
+// つながっていれば受付を始める
+bool PhoneOTAClass::joined() {
+  if (WiFi.status() != WL_CONNECTED || WiFi.localIP() == IPAddress(0, 0, 0, 0)) return false;
+  fixTetherAddress();
+  server.begin();
+  return _online = true;
+}
+
 bool PhoneOTAClass::connect() {
-  for (int i = 0; i < 3; i++) {
-    WiFi.begin(cfg.ssid, cfg.pass);
+  for (int i = 0; i < 2; i++) {
+    if (!cfg.net[i].ssid[0]) continue;
+    startJoin(i);
     unsigned long t = millis();
-    while (millis() - t < 10000) {
-      if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) return true;
+    while (millis() - t < 8000) {
+      if (joined()) return true;
       delay(250);
     }
   }
   return false;
 }
 
-void PhoneOTAClass::setupPortal(unsigned long timeoutMs) {
+void PhoneOTAClass::setupPortal() {
   Serial.println("Setup: join Wi-Fi 'R4-Setup' (pass: phoneota), open http://192.168.4.1");
   WiFi.disconnect();
   if (WiFi.beginAP(AP_NAME, AP_PASS) != WL_AP_LISTENING) { showText("AP ERR"); return; }
   delay(1000);
   server.begin();
   showText("SETUP 192.168.4.1");
-  unsigned long start = millis();
-  // 待っている間に誰かが接続したら、設定が終わるまで待ち続ける
-  while (!timeoutMs || WiFi.status() == WL_AP_CONNECTED || millis() - start < timeoutMs) {
-    serve(true);
-    delay(5);
-  }
-  WiFi.end();
+  while (true) { serve(true); delay(5); }   // 保存されると再起動する
 }
 
 void PhoneOTAClass::begin() {
@@ -232,27 +300,43 @@ void PhoneOTAClass::begin() {
   if (WiFi.status() == WL_NO_MODULE) { showText("NO WIFI MODULE"); return; }
   Serial.print("Wi-Fi firmware: "); Serial.println(WiFi.firmwareVersion());
 
-  EEPROM.get(0, cfg);
-  cfg.ssid[sizeof cfg.ssid - 1] = cfg.pass[sizeof cfg.pass - 1] = cfg.pin[sizeof cfg.pin - 1] = 0;
-  if (cfg.magic != CONFIG_MAGIC || strlen(cfg.pin) < 4) setupPortal(0);
+  loadConfig();
+  if (!cfg.net[0].ssid[0] || strlen(cfg.pin) < 4) setupPortal();
 
   if (!connect()) {
-    setupPortal(60000);   // つながらない時は1分だけ再設定を受け付け、その後オフラインで動く
-    return;
+    pinMode(SETUP_PIN, INPUT_PULLUP);
+    delay(5);
+    bool wantSetup = digitalRead(SETUP_PIN) == LOW;
+    pinMode(SETUP_PIN, INPUT);
+    if (wantSetup) setupPortal();
+    return;             // 自分のプログラムを動かしながら、poll() が裏で接続を試し続ける
   }
-  _online = true;
-  server.begin();
-  String ip = WiFi.localIP().toString();
+  IPAddress addr = WiFi.localIP();
+  String ip = addr.toString();
   Serial.print("Open http://"); Serial.println(ip);
-  showText(ip.c_str());
+  bool tether = addr[0] == 172 && addr[1] == 20 && addr[2] == 10 && addr[3] == 10;
+  if (!tether) showText(ip.c_str());   // テザリングはいつも同じアドレスなので流さない
+  showStill(ip.substring(ip.lastIndexOf('.') + 1).c_str());
   // 自分のプログラムが固まっていても、リセット直後のこの8秒なら更新できる
   unsigned long t = millis();
   while (millis() - t < 8000) { serve(false); delay(5); }
 }
 
 void PhoneOTAClass::poll() {
-  static unsigned long last = 0;
-  if (!_online || millis() - last < 200) return;   // 確認は0.2秒おき
-  serve(false);
+  static unsigned long last = 0, checked = 0, tried = 0;
+  if (!cfg.net[0].ssid[0] || millis() - last < 200) return;   // 確認は0.2秒おき
+  if (_online) {
+    if (millis() - checked > 5000) {
+      checked = millis();
+      if (WiFi.status() != WL_CONNECTED) { _online = false; tried = millis(); }
+    }
+    if (_online) serve(false);
+  } else if (millis() - checked > 1000) {
+    checked = millis();
+    if (!joined() && millis() - tried > 12000) {   // 12秒ごとに、登録したWi-Fiを順番に試す
+      startJoin(nextNet());
+      tried = millis();
+    }
+  }
   last = millis();
 }
