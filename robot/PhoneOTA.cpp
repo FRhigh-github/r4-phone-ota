@@ -16,7 +16,7 @@ static const char AP_PASS[] = "phoneota";
 static const char OTA_PATH[] = "/update.bin";
 static const uint32_t CONFIG_MAGIC = 0x52344F55;
 static const uint32_t OLD_MAGIC = 0x52344F54;
-static const int BUTTON_PIN = A5;  // GNDとの間にスイッチ。長押しで書き込み、押したまま起動してWi-Fiにつながらなければ再設定
+static const int SETUP_PIN = A5;   // Wi-Fiにつながらず、かつA5とGNDをつないで起動した時だけ再設定
 
 struct Net { char ssid[33]; char pass[64]; };
 struct Config { uint32_t magic; Net net[2]; char pin[17]; };          // Wi-Fiは2つまで
@@ -146,7 +146,20 @@ static int startDownload(const char *url) {
   modem.timeout(MODEM_TIMEOUT);
   return ok ? atoi(res.c_str()) : (int)OTAUpdate::Error::Modem;
 }
+// 最後に書き込んだビルド
+struct LastBuild { char sha[40]; uint8_t skip; };
+static const int LAST_BUILD_ADDR = 256;
+
+static void saveLastBuild(const char *sha, uint8_t skip) {
+  LastBuild b;
+  memset(&b, 0, sizeof b);
+  memcpy(b.sha, sha, strlen(sha));
+  b.skip = skip;
+  EEPROM.put(LAST_BUILD_ADDR, b);
+}
+
 static void rebootAfterFailure(OTAUpdate &ota, const char *step, int code) {
+  saveLastBuild("", 1);               // 次にRESETを押した時は、もう一度書き込みを試す
   Serial.print("OTA failed: "); Serial.print(step); Serial.print(" "); Serial.println(code);
   showText((String("ERR ") + step + " " + code).c_str());
   ota.reset();        // Wi-Fi側のマイコンも再起動して、次の更新に備える
@@ -179,6 +192,7 @@ static void runUpdate(const char *sha) {
   }
   r = ota.verify();   // CRCが合わなければ書き込まない
   if (r != OTAUpdate::OTA_ERROR_NONE) rebootAfterFailure(ota, "crc", r);
+  saveLastBuild(sha, 0);
   r = ota.update(OTA_PATH);   // 成功すると新しいプログラムで再起動する
   if (r != OTAUpdate::OTA_ERROR_NONE) rebootAfterFailure(ota, "write", r);
   delay(10000);
@@ -208,18 +222,24 @@ static bool latestBuild(char sha[41]) {
   return validSha(sha);
 }
 
-// スイッチを2秒押し続けたら、最新のビルドを書き込む
-static void checkButton() {
-  static unsigned long since = 0;
-  if (digitalRead(BUTTON_PIN) == HIGH) { since = 0; return; }
-  if (!since) since = millis() | 1;
-  if (millis() - since < 2000) return;
-  since = 0;
-  if (!PhoneOTA.online()) { showText("NO WIFI"); return; }
+// 失敗の後は続けて2回リセットがかかるので、起動して8秒ほどたってから印を消す
+static void clearSkip() {
+  LastBuild b;
+  EEPROM.get(LAST_BUILD_ADDR, b);
+  if (b.skip != 1) return;
+  b.skip = 0;
+  EEPROM.put(LAST_BUILD_ADDR, b);
+}
+
+// 起動した時(RESETを押した時)に、まだ書き込んでいないビルドがあれば書き込む
+static void updateOnBoot() {
+  LastBuild b;
+  EEPROM.get(LAST_BUILD_ADDR, b);
+  if (b.skip == 1) return;            // 失敗して再起動した時は、繰り返さずに前のプログラムを動かす
   showStill("GET");
   char sha[41];
-  if (latestBuild(sha)) runUpdate(sha);
-  showText("ERR github");
+  if (!latestBuild(sha)) { showText("ERR github"); return; }
+  if (memcmp(b.sha, sha, 40)) runUpdate(sha);
 }
 // ---- 本体 ----
 void PhoneOTAClass::serve(bool portal) {
@@ -349,7 +369,6 @@ void PhoneOTAClass::setupPortal() {
 
 void PhoneOTAClass::begin() {
   Serial.begin(115200);
-  pinMode(BUTTON_PIN, INPUT_PULLUP);
   if (WiFi.status() == WL_NO_MODULE) { showText("NO WIFI MODULE"); return; }
   Serial.print("Wi-Fi firmware: "); Serial.println(WiFi.firmwareVersion());
   Serial.print("Build: "); Serial.println(FW_BUILD);
@@ -358,9 +377,15 @@ void PhoneOTAClass::begin() {
   if (!cfg.net[0].ssid[0] || strlen(cfg.pin) < 4) setupPortal();
 
   if (!connect()) {
-    if (digitalRead(BUTTON_PIN) == LOW) setupPortal();
+    clearSkip();
+    pinMode(SETUP_PIN, INPUT_PULLUP);
+    delay(5);
+    bool wantSetup = digitalRead(SETUP_PIN) == LOW;
+    pinMode(SETUP_PIN, INPUT);
+    if (wantSetup) setupPortal();
     return;             // 自分のプログラムを動かしながら、poll() が裏で接続を試し続ける
   }
+  updateOnBoot();
   IPAddress addr = WiFi.localIP();
   String ip = addr.toString();
   Serial.print("Open http://"); Serial.println(ip);
@@ -369,13 +394,13 @@ void PhoneOTAClass::begin() {
   showStill(ip.substring(ip.lastIndexOf('.') + 1).c_str());
   // 自分のプログラムが固まっていても、リセット直後のこの8秒なら更新できる
   unsigned long t = millis();
-  while (millis() - t < 8000) { serve(false); checkButton(); delay(5); }
+  while (millis() - t < 8000) { serve(false); delay(5); }
+  clearSkip();
 }
 
 void PhoneOTAClass::poll() {
   static unsigned long last = 0, checked = 0, tried = 0;
   if (!cfg.net[0].ssid[0] || millis() - last < 200) return;   // 確認は0.2秒おき
-  checkButton();
   if (_online) {
     if (millis() - checked > 5000) {
       checked = millis();

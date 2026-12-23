@@ -26,7 +26,7 @@ async function check(){if(busy)return;busy=true;$('u').disabled=true;$('r').disa
   const bad=w&&w.conclusion!='success';
   const f=await gh('/commits/firmware');if(!f.ok){say(bad?'ビルド失敗。GitHubのActionsでエラーを確認':'まだビルドがありません');break}
   const d=await f.json();sha=d.sha;next=+(d.commit.message.match(/build (\d+)/)||[])[1];$('n').textContent=next;
-  $('u').disabled=false;say(bad?'最新のコードはビルド失敗。1つ前の成功版なら書き込めます':next==cur?'最新です':'新しいビルドがあります。「書き込む」を押すか、ボードのスイッチを2秒長押し');break}
+  $('u').disabled=false;say(bad?'最新のコードはビルド失敗。1つ前の成功版なら書き込めます':next==cur?'最新です':'新しいビルドがあります。「書き込む」を押すか、ボードのRESETを1回押す');break}
 }catch(e){say('エラー: '+e.message)}$('r').disabled=false;busy=false}
 async function update(){if(busy)return;busy=true;try{await write()}finally{busy=false}}
 async function write(){$('u').disabled=$('r').disabled=true;say('開始します…');try{

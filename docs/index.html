@@ -199,7 +199,7 @@ async function build(commit){
  for(let i=0,miss=0;i<90;i++){await wait(5000);let w;
   try{w=(await api('/actions/runs?per_page=1&head_sha='+commit)).workflow_runs[0];miss=0}catch(e){if(++miss>5){say('保存しました。ビルドの結果は確認できません。'+why(e),'bad');return}continue}
   if(!w||w.status!='completed')continue;
-  if(w.conclusion=='success'){say('ビルド'+w.run_number+'ができました。ボードのスイッチを2秒長押しすると書き込みます','ok',[['ボードのページを開く',BOARD]]);return}
+  if(w.conclusion=='success'){say('ビルド'+w.run_number+'ができました。ボードのRESETを1回押すと書き込みます','ok',[['ボードのページを開く',BOARD]]);return}
   await errors(commit,w.html_url);return}
  say('ビルドが終わりません','bad',[['GitHubで見る','https://github.com/'+REPO+'/actions']])}
 async function errors(commit,url){let list=[];
